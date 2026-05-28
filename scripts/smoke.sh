@@ -56,6 +56,8 @@ elif [[ -n "${PROXY_KEYS:-}" ]]; then
   if [[ -z "$AUTH_KEY" ]]; then
     case "$MODEL" in
       deepseek*) want=deepseek ;;
+      moonshot*) want=moonshot ;;
+      kimi*)     want=moonshot ;;
       mimo*)     want=mimo ;;
       *)         want="" ;;
     esac
@@ -164,6 +166,8 @@ EFFORT_BODY() {
 # to the defaults baked into the proxy.
 DS_MODEL="$(read_env_var DEEPSEEK_MODELS | tr ',' '\n' | head -1)"
 [[ -z "$DS_MODEL" ]] && DS_MODEL="deepseek-v4-pro"
+MS_MODEL="$(read_env_var MOONSHOT_MODELS | tr ',' '\n' | head -1)"
+[[ -z "$MS_MODEL" ]] && MS_MODEL="kimi-k2"
 MI_MODEL="$(read_env_var MIMO_MODELS | tr ',' '\n' | head -1)"
 [[ -z "$MI_MODEL" ]] && MI_MODEL="mimo-v2.5-pro"
 
@@ -172,6 +176,10 @@ MI_MODEL="$(read_env_var MIMO_MODELS | tr ',' '\n' | head -1)"
 #  proves the translator didn't blow up and the upstream accepted whatever we sent.)
 for eff in none minimal low medium high xhigh; do
   check "deepseek effort=$eff"  "200" "$(post_status /v1/responses "$(EFFORT_BODY "$DS_MODEL" "$eff")")"
+done
+# Moonshot path: passthrough — should accept all effort values.
+for eff in none minimal low medium high xhigh; do
+  check "moonshot effort=$eff"  "200" "$(post_status /v1/responses "$(EFFORT_BODY "$MS_MODEL" "$eff")")"
 done
 # MiMo path: same — but `xhigh` must be clamped to `high` by the proxy or MiMo 400s.
 for eff in none minimal low medium high xhigh; do
@@ -237,6 +245,7 @@ if [[ -n "${PROXY_KEYS:-}" ]]; then
   # macOS ships bash 3.2 which has no `declare -A`. Use plain vars instead.
   IFS=',' read -ra _entries <<< "$PROXY_KEYS"
   ds_key=""
+  ms_key=""
   mi_key=""
   oa_key=""
   for e in "${_entries[@]}"; do
@@ -246,6 +255,7 @@ if [[ -n "${PROXY_KEYS:-}" ]]; then
     k="${e%:*}"
     case "$p" in
       deepseek) [[ -z "$ds_key" ]] && ds_key="$k" ;;
+      moonshot) [[ -z "$ms_key" ]] && ms_key="$k" ;;
       mimo)     [[ -z "$mi_key" ]] && mi_key="$k" ;;
       openai)   [[ -z "$oa_key" ]] && oa_key="$k" ;;
     esac
@@ -265,6 +275,12 @@ if [[ -n "${PROXY_KEYS:-}" ]]; then
       check "deepseek-key + mimo model 401"   "401" "$(post_with_key "$ds_key" /v1/responses '{"model":"mimo-v2.5-pro","input":"x"}')"
     fi
     check "deepseek-key, no model -> default" "200" "$(post_with_key "$ds_key" /v1/responses '{"input":"x"}')"
+  fi
+  if [[ -n "$ms_key" ]]; then
+    check "moonshot-key + moonshot model"     "200" "$(post_with_key "$ms_key" /v1/responses '{"model":"kimi-k2","input":"x"}')"
+    if [[ -n "$ds_key" ]]; then
+      check "moonshot-key + deepseek model 401" "401" "$(post_with_key "$ms_key" /v1/responses '{"model":"deepseek-v4-flash","input":"x"}')"
+    fi
   fi
   if [[ -n "$mi_key" ]]; then
     check "mimo-key + mimo model"             "200" "$(post_with_key "$mi_key" /v1/responses '{"model":"mimo-v2.5-pro","input":"x"}')"

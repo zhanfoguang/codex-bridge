@@ -2,7 +2,7 @@
 
 <p align="center">
   A zero-dependency local proxy that lets <a href="https://github.com/openai/codex">Codex CLI</a> talk to
-  <strong>DeepSeek</strong>, <strong>Xiaomi MiMo</strong>, and <strong>OpenAI</strong> through a single
+  <strong>DeepSeek</strong>, <strong>Moonshot (Kimi)</strong>, <strong>Xiaomi MiMo</strong>, and <strong>OpenAI</strong> through a single
   <code>base_url</code>.
 </p>
 
@@ -27,12 +27,12 @@ codex-bridge translates between them in both directions — streaming SSE, tool 
 
 ## Features
 
-- **Multi-provider routing** — DeepSeek / MiMo / OpenAI, auto-selected by model name
+- **Multi-provider routing** — DeepSeek / Moonshot (Kimi) / MiMo / OpenAI, auto-selected by model name. Easy to add more providers.
 - **Bi-directional protocol translation** — Responses API ↔ Chat Completions with streaming SSE bridge
 - **Per-provider reasoning effort translation** — Codex's `none | minimal | low | medium | high | xhigh` mapped to each upstream's native format
 - **Thinking-mode tool-call round-trip** — caches `reasoning_content` and replays it so DeepSeek's thinking mode survives multi-turn tool calls
 - **Inbound auth gate** — `PROXY_AUTH_KEY` / `PROXY_KEYS` with optional per-key provider locking
-- **Session continuity** — `previous_response_id` works across providers (LRU-bounded store)
+- **Session continuity** — `previous_response_id` works across providers (LRU-bounded store with disk persistence)
 - **Built-in `web_fetch` tool** — bypasses sandbox restrictions for URL-heavy conversations
 - **Tool-call circuit breaker** — soft warning + hard tool stripping on runaway tool loops
 - **Single-file, zero dependencies** — one `proxy.mjs` (~2000 lines), no `npm install`
@@ -51,7 +51,9 @@ Edit `.env` — at minimum:
 
 ```bash
 PROXY_AUTH_KEY=sk-proxy-local-$(openssl rand -hex 24)   # generate one
+# Add at least one upstream key (DeepSeek, Moonshot, MiMo, or OpenAI)
 DEEPSEEK_API_KEY=sk-...                                  # from platform.deepseek.com
+# MOONSHOT_API_KEY=sk-...                                # from platform.moonshot.cn
 ```
 
 ### 2. Start the proxy
@@ -96,13 +98,13 @@ Run `codex` — done.
 │             │  Authorization:     │    :4000     │
 └─────────────┘  Bearer <key>       └──────┬───────┘
                                            │  model-based routing
-                   ┌───────────────────────┼────────────────────────┐
-                   │                       │                        │
-                   ▼                       ▼                        ▼
-          ┌────────────────┐      ┌────────────────┐       ┌──────────────┐
-          │   DeepSeek V4  │      │  Xiaomi MiMo   │       │    OpenAI    │
-          │ Chat Complet.  │      │ Chat Complet.  │       │  Responses   │
-          └────────────────┘      └────────────────┘       └──────────────┘
+                   ┌───────────────────────┼────────────────────────┬────────────────────────┐
+                   │                       │                        │                        │
+                   ▼                       ▼                        ▼                        ▼
+          ┌────────────────┐      ┌────────────────┐       ┌──────────────┐       ┌────────────────┐
+          │   DeepSeek V4  │      │  Xiaomi MiMo   │       │    OpenAI    │       │  Moonshot Kimi │
+          │ Chat Complet.  │      │ Chat Complet.  │       │  Responses   │       │ Chat Complet.  │
+          └────────────────┘      └────────────────┘       └──────────────┘       └────────────────┘
 ```
 
 ## Configuration
@@ -114,7 +116,7 @@ All settings via environment variables (see `env.example` for full documentation
 | Variable | Default | Description |
 |---|---|---|
 | `PROXY_AUTH_KEY` | — | Single inbound key (no provider lock) |
-| `PROXY_KEYS` | — | Multi-key table: `<key>:<provider>,...` where provider ∈ `deepseek`/`mimo`/`openai`/`*` |
+| `PROXY_KEYS` | — | Multi-key table: `<key>:<provider>,...` where provider ∈ `deepseek`/`moonshot`/`mimo`/`openai`/`*` |
 
 Both empty = auth disabled (not recommended).
 
@@ -125,6 +127,9 @@ Both empty = auth disabled (not recommended).
 | `DEEPSEEK_API_KEY` | — | DeepSeek upstream key |
 | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com/v1` | DeepSeek base URL |
 | `DEEPSEEK_MODELS` | `deepseek-v4-pro,deepseek-v4-flash` | Models to advertise |
+| `MOONSHOT_API_KEY` | — | Moonshot (Kimi) upstream key |
+| `MOONSHOT_BASE_URL` | `https://api.moonshot.cn/v1` | Moonshot base URL |
+| `MOONSHOT_MODELS` | `moonshot-v1-8k,moonshot-v1-32k,moonshot-v1-128k,kimi-k2` | Models to advertise |
 | `MIMO_API_KEY` | — | Xiaomi MiMo upstream key |
 | `MIMO_BASE_URL` | `https://token-plan-cn.xiaomimimo.com/v1` | MiMo base URL |
 | `MIMO_MODELS` | `mimo-v2.5-pro` | Models to advertise (**must be lowercase**) |
@@ -156,23 +161,32 @@ Both empty = auth disabled (not recommended).
 
 Each request is routed by model name, in priority order:
 
-1. **Exact match** — model appears in `DEEPSEEK_MODELS`, `MIMO_MODELS`, or `OPENAI_MODELS`
+1. **Exact match** — model appears in `DEEPSEEK_MODELS`, `MOONSHOT_MODELS`, `MIMO_MODELS`, or `OPENAI_MODELS`
 2. **Prefix heuristic** — model starts with an `OPENAI_MODEL_PREFIXES` entry → OpenAI
-3. **Name hint** — model contains `deepseek` or `mimo` → corresponding provider
+3. **Name hint** — model contains `deepseek`, `moonshot`, or `kimi` → Moonshot; contains `mimo` → MiMo
 4. **Fallback** — `DEFAULT_PROVIDER`, then first provider with a configured key
 
 ## Reasoning Effort Translation
 
 Codex sends `none | minimal | low | medium | high | xhigh`. Each upstream accepts a different subset:
 
-| Codex effort | DeepSeek | MiMo | OpenAI |
-|---|---|---|---|
-| `none` | `thinking: {type: "disabled"}` | `thinking: {type: "disabled"}` | field removed |
-| `minimal` | `reasoning_effort: "low"` | `reasoning_effort: "low"` | passthrough |
-| `low` / `medium` / `high` | passthrough | passthrough | passthrough |
-| `xhigh` | `reasoning_effort: "xhigh"` | clamped to `high` | clamped to `high` |
+| Codex effort | DeepSeek | Moonshot (Kimi) | MiMo | OpenAI |
+|---|---|---|---|---|
+| `none` | `thinking: {type: "disabled"}` | passthrough | `thinking: {type: "disabled"}` | field removed |
+| `minimal` | `reasoning_effort: "low"` | passthrough | `reasoning_effort: "low"` | passthrough |
+| `low` / `medium` / `high` | passthrough | passthrough | passthrough | passthrough |
+| `xhigh` | `reasoning_effort: "xhigh"` | passthrough | clamped to `high` | clamped to `high` |
 
 > **Note:** DeepSeek silently ignores `enable_thinking: false`. The proxy uses `thinking: {type: "disabled"}` instead.
+
+## Vision / Image Support
+
+Only **Moonshot (Kimi)** natively supports image input via the Chat Completions API. When you send an `input_image` block:
+
+- **Kimi** → forwarded as `image_url` (the model sees the actual image).
+- **DeepSeek / MiMo / OpenAI (via proxy)** → converted to a text placeholder `[Image: <url>]` so the request doesn't 400.
+
+If you need DeepSeek or another provider to "see" an image, describe it in text yourself, or switch to a Kimi model via CC Switch.
 
 ## Endpoints
 
@@ -190,7 +204,7 @@ Codex sends `none | minimal | low | medium | high | xhigh`. Each upstream accept
 ```bash
 ./scripts/smoke.sh                    # uses localhost:4000 by default
 ./scripts/smoke.sh http://host:4000   # custom target
-MODEL=mimo-v2.5-pro ./scripts/smoke.sh  # test a different model
+MODEL=kimi-k2 ./scripts/smoke.sh       # test a different model
 ```
 
 Runs 30 checks covering endpoints, input shapes, auth gate, streaming completion, effort translation, tool-call round-trips, and provider locking.
@@ -214,10 +228,10 @@ Runs 30 checks covering endpoints, input shapes, auth gate, streaming completion
 
 ### Multi-provider switching
 
-If you have multiple upstream keys (e.g., one for DeepSeek, one for MiMo), use `PROXY_KEYS` in `.env` to create per-provider inbound keys:
+If you have multiple upstream keys (e.g., one for DeepSeek, one for Kimi, one for MiMo), use `PROXY_KEYS` in `.env` to create per-provider inbound keys:
 
 ```bash
-PROXY_KEYS=sk-deepseek-aaa:deepseek,sk-mimo-bbb:mimo,sk-all-ccc:*
+PROXY_KEYS=sk-deepseek-aaa:deepseek,sk-kimi-bbb:moonshot,sk-mimo-ccc:mimo,sk-all-ddd:*
 ```
 
 Then create a separate CC Switch profile for each key — switching profiles swaps which upstream provider codex-bridge routes to.
@@ -257,13 +271,13 @@ cc-switch use codex-bridge
 | `401 Unauthorized` | Auth key mismatch | Ensure `OPENAI_API_KEY` in `~/.codex/auth.json` matches `PROXY_AUTH_KEY` in `.env` |
 | `--env-file: not recognized` | Node.js < 20 | Use `set -a && source .env && set +a && node proxy.mjs` |
 | Upstream timeout | Slow provider response | Increase `UPSTREAM_TIMEOUT_MS` in `.env` (default 120 000 ms) |
-| Model not found | Model not in any `*_MODELS` list | Add it to `DEEPSEEK_MODELS` / `MIMO_MODELS` / `OPENAI_MODELS`, or use `MODEL_CATALOG_PATH` |
+| Model not found | Model not in any `*_MODELS` list | Add it to `DEEPSEEK_MODELS` / `MOONSHOT_MODELS` / `MIMO_MODELS` / `OPENAI_MODELS`, or use `MODEL_CATALOG_PATH` |
 
 ## Requirements
 
 - Node.js 18+
 - macOS / Linux / Windows
-- At least one upstream API key (DeepSeek, MiMo, or OpenAI)
+- At least one upstream API key (DeepSeek, Moonshot/Kimi, MiMo, or OpenAI)
 
 ## License
 

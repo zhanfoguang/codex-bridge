@@ -96,6 +96,10 @@ const MIMO_BASE = process.env.MIMO_BASE_URL || "https://token-plan-cn.xiaomimimo
 const MIMO_KEY = process.env.MIMO_API_KEY || "";
 const MIMO_MODELS = parseCsv(process.env.MIMO_MODELS || "mimo-v2.5-pro");
 
+const MOONSHOT_BASE = process.env.MOONSHOT_BASE_URL || "https://api.moonshot.cn/v1";
+const MOONSHOT_KEY = process.env.MOONSHOT_API_KEY || "";
+const MOONSHOT_MODELS = parseCsv(process.env.MOONSHOT_MODELS || "moonshot-v1-8k,moonshot-v1-32k,moonshot-v1-128k,kimi-k2");
+
 const OPENAI_BASE = process.env.OPENAI_BASE_URL || "https://api.openai.com/v1";
 const OPENAI_KEY = process.env.OPENAI_API_KEY || "";
 // Default empty — OpenAI is opt-in, set OPENAI_MODELS or OPENAI_API_KEY explicitly to enable.
@@ -116,7 +120,7 @@ function getGithubToken() {
 }
 
 if (!DEEPSEEK_KEY && !OPENAI_KEY && !MIMO_KEY) {
-  console.error("At least one upstream provider key is required: set DEEPSEEK_API_KEY, MIMO_API_KEY, and/or OPENAI_API_KEY");
+  console.error("At least one upstream provider key is required: set DEEPSEEK_API_KEY, MOONSHOT_API_KEY, MIMO_API_KEY, and/or OPENAI_API_KEY");
   process.exit(1);
 }
 
@@ -130,19 +134,20 @@ const MODEL_CATALOG_PATH = (process.env.MODEL_CATALOG_PATH || "").trim();
 function loadCatalogModels(path) {
   try {
     const raw = JSON.parse(fs.readFileSync(path, "utf-8"));
-    const out = { deepseek: [], mimo: [], openai: [] };
+    const out = { deepseek: [], moonshot: [], mimo: [], openai: [] };
     for (const m of raw.models || []) {
       if (!m?.slug) continue;
       let p = (m.provider || "").toLowerCase();
       if (!p) {
         const s = m.slug.toLowerCase();
         if (s.startsWith("deepseek")) p = "deepseek";
+        else if (s.startsWith("moonshot") || s.startsWith("kimi")) p = "moonshot";
         else if (s.startsWith("mimo") || s.startsWith("xiaomi")) p = "mimo";
         else if (s.startsWith("gpt-") || s.startsWith("o1") || s.startsWith("o3") || s.startsWith("o4") || s.startsWith("codex-") || s.startsWith("chatgpt-")) p = "openai";
       }
       if (out[p]) out[p].push(m.slug);
     }
-    console.log(`[codex-bridge] model_catalog: loaded ${path} (deepseek=${out.deepseek.length}, mimo=${out.mimo.length}, openai=${out.openai.length})`);
+    console.log(`[codex-bridge] model_catalog: loaded ${path} (deepseek=${out.deepseek.length}, moonshot=${out.moonshot.length}, mimo=${out.mimo.length}, openai=${out.openai.length})`);
     return out;
   } catch (err) {
     console.warn(`[codex-bridge] model_catalog: ${path} unreadable (${err.message}), falling back to env lists`);
@@ -152,6 +157,7 @@ function loadCatalogModels(path) {
 const CATALOG = MODEL_CATALOG_PATH ? loadCatalogModels(MODEL_CATALOG_PATH) : null;
 if (CATALOG) {
   if (CATALOG.deepseek.length) DEEPSEEK_MODELS.splice(0, DEEPSEEK_MODELS.length, ...CATALOG.deepseek);
+  if (CATALOG.moonshot.length) MOONSHOT_MODELS.splice(0, MOONSHOT_MODELS.length, ...CATALOG.moonshot);
   if (CATALOG.mimo.length) MIMO_MODELS.splice(0, MIMO_MODELS.length, ...CATALOG.mimo);
   if (CATALOG.openai.length) OPENAI_MODELS.splice(0, OPENAI_MODELS.length, ...CATALOG.openai);
 }
@@ -162,6 +168,7 @@ if (CATALOG) {
 const OAI_COMPAT_PROVIDERS = {
   deepseek: { base: DEEPSEEK_BASE, key: DEEPSEEK_KEY, models: DEEPSEEK_MODELS, defaultModel: DEEPSEEK_MODELS[0] || "deepseek-v4-pro", envKey: "DEEPSEEK_API_KEY" },
   mimo:     { base: MIMO_BASE,     key: MIMO_KEY,     models: MIMO_MODELS,     defaultModel: MIMO_MODELS[0]     || "mimo-v2.5-pro",   envKey: "MIMO_API_KEY"     },
+  moonshot: { base: MOONSHOT_BASE, key: MOONSHOT_KEY, models: MOONSHOT_MODELS, defaultModel: MOONSHOT_MODELS[0] || "kimi-k2",         envKey: "MOONSHOT_API_KEY" },
 };
 
 const enabledProviders = new Set();
@@ -192,6 +199,45 @@ const responseStore = new Map();
 const STORE_TTL = Number(process.env.STORE_TTL_MS) || 60 * 60 * 1000; // 1 hour
 const STORE_MAX = Number(process.env.STORE_MAX) || 500;
 const MAX_CONSECUTIVE_TOOL_CALLS = Number(process.env.MAX_CONSECUTIVE_TOOL_CALLS) || 20; // circuit breaker threshold
+
+const RESPONSE_STORE_PATH = process.env.RESPONSE_STORE_PATH || new URL('response-store.json', import.meta.url).pathname;
+
+function loadResponseStore() {
+  try {
+    const raw = fs.readFileSync(RESPONSE_STORE_PATH, 'utf-8');
+    const entries = JSON.parse(raw);
+    const now = Date.now();
+    let loaded = 0;
+    let expired = 0;
+    for (const [key, val] of entries) {
+      if (!val || typeof val.storedAt !== 'number') continue;
+      if (now - val.storedAt > STORE_TTL) {
+        expired++;
+        continue;
+      }
+      responseStore.set(key, val);
+      loaded++;
+    }
+    if (loaded > 0 || expired > 0) {
+      log.info(`[proxy] loaded ${loaded} responses from disk (${expired} expired skipped)`);
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      log.warn(`[proxy] failed to load response store: ${err.message}`);
+    }
+  }
+}
+
+function saveResponseStore() {
+  try {
+    const entries = Array.from(responseStore.entries());
+    fs.writeFileSync(RESPONSE_STORE_PATH, JSON.stringify(entries), 'utf-8');
+  } catch (err) {
+    log.warn(`[proxy] failed to save response store: ${err.message}`);
+  }
+}
+
+loadResponseStore();
 const UPSTREAM_TIMEOUT = Number(process.env.UPSTREAM_TIMEOUT_MS) || 120000; // 2 min, applies to upstream chat/completions/responses calls
 
 // --- Proxy-side web_fetch tool (bypasses sandbox restrictions) ---
@@ -376,6 +422,7 @@ function getFallbackProvider() {
 const OAI_COMPAT_NAME_HINTS = [
   { provider: "deepseek", tokens: ["deepseek"] },
   { provider: "mimo",     tokens: ["mimo", "xiaomi"] },
+  { provider: "moonshot", tokens: ["moonshot", "kimi"] },
 ];
 
 function resolveProviderForModel(model) {
@@ -437,6 +484,7 @@ function storeResponse(id, data) {
   }
 
   responseStore.set(id, { ...data, storedAt: Date.now(), consecutiveToolCalls });
+  saveResponseStore();
   log.info(
     `[proxy] stored response ${id} (provider=${data.provider || "unknown"}, store size: ${responseStore.size}${consecutiveToolCalls > 0 ? `, consecutive_tc: ${consecutiveToolCalls}` : ""})`
   );
@@ -710,10 +758,22 @@ function responsesRequestToChatCompletions(body, provider) {
           content = item.content;
         } else if (Array.isArray(item.content)) {
           content = item.content.map((block) => {
-            if (block.type === "input_text") return { type: "text", text: block.text };
-            if (block.type === "output_text") return { type: "text", text: block.text };
+            if (block.type === "input_text" || block.type === "output_text") {
+              return { type: "text", text: block.text };
+            }
             if (block.type === "input_image") {
-              return { type: "image_url", image_url: { url: block.image_url || block.url } };
+              const url = block.image_url || block.url || "";
+              if (provider === "moonshot") {
+                return { type: "image_url", image_url: { url } };
+              }
+              return { type: "text", text: `[Image: ${url}]` };
+            }
+            if (block.type === "image_url") {
+              if (provider === "moonshot") {
+                return block;
+              }
+              const url = block.image_url?.url || block.image_url || "";
+              return { type: "text", text: `[Image: ${url}]` };
             }
             return block;
           });
@@ -2026,6 +2086,146 @@ const server = http.createServer(async (req, res) => {
       log.error("[proxy] responses route error:", err.message);
       if (!res.headersSent) sendJson(res, 500, { error: { message: err.message } });
     }
+    return;
+  }
+
+  if (req.method === "POST" && (req.url === "/v1/responses/compact" || req.url === "/responses/compact")) {
+    const body = await readJsonBody(req, res);
+    if (!body) return;
+
+    const stored = touchResponse(body.response_id);
+    if (!stored) {
+      sendJson(res, 404, { error: { message: "Response not found" } });
+      return;
+    }
+
+    const provider = stored.provider || "unknown";
+
+    // OpenAI path: forward directly to OpenAI's native compact endpoint.
+    if (provider === "openai") {
+      if (!OPENAI_KEY) {
+        sendJson(res, 400, { error: { message: "OPENAI_API_KEY is not configured" } });
+        return;
+      }
+      const upstreamRes = await fetchWithTimeout(`${OPENAI_BASE}/responses/compact`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${OPENAI_KEY}`,
+        },
+        body: JSON.stringify(body),
+      });
+      if (!upstreamRes.ok) {
+        await sendUpstreamError(upstreamRes, res);
+        return;
+      }
+      const response = await upstreamRes.json();
+      sendJson(res, 200, response);
+      return;
+    }
+
+    // OAI-compatible path: run a local summarisation via chat completions.
+    const cfg = OAI_COMPAT_PROVIDERS[provider];
+    if (!cfg || !cfg.key) {
+      sendJson(res, 400, { error: { message: `${cfg?.envKey || provider.toUpperCase() + "_API_KEY"} is not configured` } });
+      return;
+    }
+
+    const chainItems = resolveResponseChain(body.response_id);
+    const conversationText = chainItems.map((item) => {
+      if (item.type === "message") {
+        const role = item.role === "user" ? "User" : "Assistant";
+        let text = "";
+        if (typeof item.content === "string") {
+          text = item.content;
+        } else if (Array.isArray(item.content)) {
+          text = item.content.map((c) => c.text || "").join("");
+        }
+        return `${role}: ${text}`;
+      }
+      if (item.type === "function_call") {
+        return `Tool call: ${item.name}(${item.arguments || ""})`;
+      }
+      if (item.type === "function_call_output") {
+        return `Tool output: ${item.output || ""}`;
+      }
+      return "";
+    }).filter(Boolean).join("\n\n");
+
+    if (!conversationText.trim()) {
+      const compactId = `resp_${uid()}`;
+      sendJson(res, 200, {
+        id: compactId,
+        object: "response",
+        created_at: Math.floor(Date.now() / 1000),
+        status: "completed",
+        model: body.model || cfg.defaultModel,
+        output: [{
+          type: "message",
+          id: `msg_${uid()}`,
+          status: "completed",
+          role: "assistant",
+          content: [{ type: "output_text", text: "[No content to compact]", annotations: [] }],
+        }],
+        previous_response_id: body.response_id,
+        usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+      });
+      return;
+    }
+
+    const summaryReq = {
+      model: body.model || cfg.defaultModel,
+      messages: [
+        { role: "system", content: "Summarize the following conversation concisely, preserving key decisions, facts, and tool outputs. Output only the summary, no preamble." },
+        { role: "user", content: conversationText.slice(0, 120000) },
+      ],
+      stream: false,
+      max_tokens: 4096,
+    };
+
+    const upstreamRes = await fetchWithTimeout(`${cfg.base}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cfg.key}`,
+      },
+      body: JSON.stringify(summaryReq),
+    });
+
+    if (!upstreamRes.ok) {
+      await sendUpstreamError(upstreamRes, res);
+      return;
+    }
+
+    const ccResponse = await upstreamRes.json();
+    const summaryText = ccResponse.choices?.[0]?.message?.content || "[Compaction summary unavailable]";
+
+    const compactId = `resp_${uid()}`;
+    const response = {
+      id: compactId,
+      object: "response",
+      created_at: Math.floor(Date.now() / 1000),
+      status: "completed",
+      model: body.model || cfg.defaultModel,
+      output: [{
+        type: "message",
+        id: `msg_${uid()}`,
+        status: "completed",
+        role: "assistant",
+        content: [{ type: "output_text", text: summaryText, annotations: [] }],
+      }],
+      previous_response_id: body.response_id,
+      usage: translateUsage(ccResponse.usage),
+    };
+
+    storeResponse(compactId, {
+      provider,
+      input: [{ type: "message", role: "user", content: "[Compaction request]" }],
+      output: response.output,
+      previousResponseId: body.response_id,
+    });
+
+    sendJson(res, 200, response);
     return;
   }
 

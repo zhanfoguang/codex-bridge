@@ -3,3 +3,9 @@ node_modules/
 *.log
 .DS_Store
 .claude/
+response-store.json
+
+# User-local helper scripts / notes (not part of the published project)
+README.txt
+start.sh
+stop.sh
